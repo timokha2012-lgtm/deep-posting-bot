@@ -2,9 +2,10 @@
 const https = require('https');
 
 const TG_TOKEN = process.env.TG_TOKEN;
-const ANTHROPIC_KEY = process.env.ANTHROPIC_KEY;
+const AI_API_KEY = process.env.AI_COMPAT_API_KEY || process.env.VSEGPT_API_KEY;
+const AI_BASE_URL = (process.env.AI_COMPAT_BASE_URL || 'https://api.vsegpt.ru/v1').replace(/\/+$/, '');
+const AI_MODEL = process.env.AI_COMPAT_MODEL || process.env.VSEGPT_MODEL || 'openai/gpt-4.1-mini';
 const CHANNELS = (process.env.CHANNELS || '@Helpforaddicts').split(',').map(s => s.trim());
-const MODEL = process.env.MODEL || 'claude-sonnet-4-6';
 const FEED_CHANNEL = 'vl';
 
 // Нумерация #деньN сохранена: 16.04.2026 был день 76
@@ -114,13 +115,17 @@ function apiRequest(hostname, path, data, extraHeaders = {}) {
   });
 }
 
-async function claude(userPrompt, maxTokens) {
-  const r = await apiRequest('api.anthropic.com', '/v1/messages', {
-    model: MODEL, max_tokens: maxTokens, temperature: 1, system: SYSTEM,
-    messages: [{ role: 'user', content: userPrompt }],
-  }, { 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01' });
-  if (r.error || !r.content) throw new Error('API error: ' + JSON.stringify(r).slice(0, 300));
-  return r.content.map(i => i.text || '').join('').trim().replace(/\*\*/g, '').replace(/#\S+/g, '').trim();
+async function generateText(userPrompt, maxTokens) {
+  if (!AI_API_KEY) throw new Error('AI_COMPAT_API_KEY не задан в Railway');
+  const endpoint = new URL(AI_BASE_URL + '/chat/completions');
+  const r = await apiRequest(endpoint.hostname, endpoint.pathname + endpoint.search, {
+    model: AI_MODEL, max_tokens: maxTokens, temperature: 0.8,
+    messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: userPrompt }],
+  }, { Authorization: `Bearer ${AI_API_KEY}` });
+  if (r.error || !r.choices || !r.choices[0]) throw new Error('VseGPT API error: ' + JSON.stringify(r).slice(0, 400));
+  const text = String(r.choices[0].message && r.choices[0].message.content || '').trim();
+  if (!text) throw new Error('VseGPT вернул пустой текст');
+  return text.replace(/\*\*/g, '').replace(/#\S+/g, '').trim();
 }
 
 // ─────────── ТЕМЫ НЕДЕЛИ ИЗ ПРОГРАММЫ (одобренные в админке) ───────────
@@ -202,7 +207,7 @@ async function morningPost() {
   if (item) feedToday = { day: dayOfYear(getMoscowNow()), item };
   const topic = item ? item.title : todayTopic();
   const lens = LENSES[getMoscowNow().getDay()];
-  const text = await claude(`${item ? feedPromptBlock(item) + '\n\n' : ''}Тема: «${topic}».\nЛинза сегодня: ${lens}\n\nНапиши только текст поста.`, 1200);
+  const text = await generateText(`${item ? feedPromptBlock(item) + '\n\n' : ''}Тема: «${topic}».\nЛинза сегодня: ${lens}\n\nНапиши только текст поста.`, 1200);
   return { text: text + tags(), label: `утро${item ? ' [тема недели]' : ''} | ${topic}`, feedItem: item };
 }
 
@@ -210,12 +215,12 @@ async function morningPost() {
 async function eveningPost() {
   const topic = currentTopic();
   if (dayOfYear(getMoscowNow()) % 2 === 0) {
-    const text = await claude(
+    const text = await generateText(
       `Вечерний ЧЕК-ЛИСТ по теме утра: «${topic}».
 Формат: одна строка-заход, затем 7 пунктов с тире — каждый конкретное поведение, которое человек узнает за собой (не чувство, а поступок). Затем 2 предложения честного вывода: что значит, если совпало 4 и больше. Последней строкой — предложи написать номер пункта, который задел сильнее всего. 90–140 слов.`, 800);
     return { text: text + tags(' #чеклист'), label: `вечер чек-лист | ${topic}` };
   }
-  const raw = await claude(
+  const raw = await generateText(
     `Вечерний ОПРОС по теме утра: «${topic}».
 Заход должен быть законченным самостоятельным текстом: не ссылайся на утренний пост («утром мы говорили» и т.п.) — человек мог его не видеть. Одна острая мысль по теме, затем последней строкой — короткое приглашение ответить в опросе ниже (анонимно).
 Верни строго JSON без пояснений: {"intro": "2–3 коротких абзаца захода, 60–100 слов, без вопроса опроса, последняя строка — приглашение ответить в опросе ниже", "question": "вопрос опроса до 250 символов", "options": ["5 вариантов, каждый до 90 символов, все честные, без одного правильного"]}`, 800);
