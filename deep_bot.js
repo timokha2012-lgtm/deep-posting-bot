@@ -118,10 +118,20 @@ function apiRequest(hostname, path, data, extraHeaders = {}) {
 async function generateText(userPrompt, maxTokens) {
   if (!AI_API_KEY) throw new Error('AI_COMPAT_API_KEY не задан в Railway');
   const endpoint = new URL(AI_BASE_URL + '/chat/completions');
-  const r = await apiRequest(endpoint.hostname, endpoint.pathname + endpoint.search, {
-    model: AI_MODEL, max_tokens: maxTokens, temperature: 0.8,
-    messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: userPrompt }],
-  }, { Authorization: `Bearer ${AI_API_KEY}` });
+  const retryDelays = [2000, 5000, 10000, 20000];
+  let r;
+  for (let attempt = 0; ; attempt++) {
+    r = await apiRequest(endpoint.hostname, endpoint.pathname + endpoint.search, {
+      model: AI_MODEL, max_tokens: maxTokens, temperature: 0.8,
+      messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: userPrompt }],
+    }, { Authorization: `Bearer ${AI_API_KEY}` });
+
+    const isRateLimit = r && r.error && Number(r.error.code) === 429;
+    if (!isRateLimit || attempt >= retryDelays.length) break;
+    const delay = retryDelays[attempt];
+    console.warn(`VseGPT временно ограничил запрос. Повтор через ${delay / 1000} сек.`);
+    await new Promise(resolve => setTimeout(resolve, delay));
+  }
   if (r.error || !r.choices || !r.choices[0]) throw new Error('VseGPT API error: ' + JSON.stringify(r).slice(0, 400));
   const text = String(r.choices[0].message && r.choices[0].message.content || '').trim();
   if (!text) throw new Error('VseGPT вернул пустой текст');
