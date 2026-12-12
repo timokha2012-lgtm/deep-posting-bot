@@ -103,16 +103,67 @@ function apiRequest(hostname, path, data, extraHeaders = {}) {
     const req = https.request({
       hostname, path, method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...extraHeaders },
+      timeout: 60000,
     }, res => {
       res.setEncoding('utf8');
       let d = '';
       res.on('data', c => (d += c));
       res.on('end', () => { try { resolve(JSON.parse(d)); } catch (e) { resolve({ error: d }); } });
     });
+    req.on('timeout', () => req.destroy(new Error('таймаут запроса к ' + hostname)));
     req.on('error', reject);
     req.write(body);
     req.end();
   });
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Есть ли уже в публичной ленте канала пост, начинающийся с этого текста (защита от дубля при повторе)
+function alreadyInChannel(channel, text) {
+  return new Promise(resolve => {
+    if (!channel.startsWith('@')) return resolve(false);
+    const probe = String(text).replace(/\s+/g, ' ').trim().slice(0, 40);
+    const req = https.get(`https://t.me/s/${channel.slice(1)}`, { timeout: 15000 }, res => {
+      res.setEncoding('utf8');
+      let d = '';
+      res.on('data', c => (d += c));
+      res.on('end', () => {
+        const plain = d.replace(/<br\s*\/?>/g, ' ').replace(/<[^>]+>/g, '')
+          .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+          .replace(/\s+/g, ' ');
+        resolve(plain.includes(probe));
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+
+// Отправка в Telegram с повтором при сетевом сбое (5, 15, 30 сек). Перед повтором проверяем ленту, чтобы не задублить.
+async function telegramSend(method, payload, { channel, probeText } = {}) {
+  const delays = [5000, 15000, 30000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await apiRequest('api.telegram.org', `/bot${TG_TOKEN}/${method}`, payload);
+    } catch (e) {
+      if (attempt >= delays.length) throw new Error(`Telegram ${method}: ${e.message || e.code || 'сетевая ошибка'}`);
+      console.warn(`Telegram ${method}: ${e.message || e.code || 'сетевая ошибка'}. Повтор через ${delays[attempt] / 1000} сек.`);
+      await sleep(delays[attempt]);
+      if (channel && probeText) {
+        const seen = await alreadyInChannel(channel, probeText);
+        if (seen === true) { console.warn(`Пост уже есть в ${channel}, повтор не нужен.`); return { ok: true, assumed: true }; }
+        if (seen === null) throw new Error(`Telegram ${method}: сбой сети, лента ${channel} недоступна для проверки — повтор отменён, чтобы не задублить`);
+      }
+    }
+  }
+}
+
+async function notifyOwner(text) {
+  if (!OWNER_CHAT_ID) return;
+  try {
+    await telegramSend('sendMessage', { chat_id: OWNER_CHAT_ID, text });
+  } catch (e) { console.error('Не удалось уведомить владельца:', e.message); }
 }
 
 async function generateText(userPrompt, maxTokens) {
@@ -191,7 +242,7 @@ ${item.question ? 'Вопрос-крючок: ' + item.question : ''}
 // Копия поста тебе в личку — для ручной вставки в MAX
 async function sendMaxCopy(label, text) {
   if (!OWNER_CHAT_ID) return;
-  await apiRequest('api.telegram.org', `/bot${TG_TOKEN}/sendMessage`, {
+  await telegramSend('sendMessage', {
     chat_id: OWNER_CHAT_ID, text: `📋 Для MAX (${label}) — скопируй и вставь:\n\n${text}`,
   });
 }
@@ -230,12 +281,26 @@ async function eveningPost() {
 Формат: одна строка-заход, затем 7 пунктов с тире — каждый конкретное поведение, которое человек узнает за собой (не чувство, а поступок). Затем 2 предложения честного вывода: что значит, если совпало 4 и больше. Последней строкой — предложи написать номер пункта, который задел сильнее всего. 90–140 слов.`, 800);
     return { text: text + tags(' #чеклист'), label: `вечер чек-лист | ${topic}` };
   }
-  const raw = await generateText(
-    `Вечерний ОПРОС по теме утра: «${topic}».
+  const pollPrompt = `Вечерний ОПРОС по теме утра: «${topic}».
 Заход должен быть законченным самостоятельным текстом: не ссылайся на утренний пост («утром мы говорили» и т.п.) — человек мог его не видеть. Одна острая мысль по теме, затем последней строкой — короткое приглашение ответить в опросе ниже (анонимно).
-Верни строго JSON без пояснений: {"intro": "2–3 коротких абзаца захода, 60–100 слов, без вопроса опроса, последняя строка — приглашение ответить в опросе ниже", "question": "вопрос опроса до 250 символов", "options": ["5 вариантов, каждый до 90 символов, все честные, без одного правильного"]}`, 800);
-  const json = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
-  return { text: json.intro + tags(' #опрос'), poll: json, label: `вечер опрос | ${topic}` };
+Верни строго JSON без пояснений: {"intro": "2–3 коротких абзаца захода, 60–100 слов, без вопроса опроса, последняя строка — приглашение ответить в опросе ниже", "question": "вопрос опроса до 250 символов", "options": ["5 вариантов, каждый до 90 символов, все честные, без одного правильного"]}`;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const raw = await generateText(pollPrompt, 800);
+      const json = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
+      if (!json.intro || !json.question || !Array.isArray(json.options) || json.options.length < 2) throw new Error('в JSON опроса не хватает полей');
+      return { text: json.intro + tags(' #опрос'), poll: json, label: `вечер опрос | ${topic}` };
+    } catch (e) {
+      lastErr = e;
+      console.warn(`Опрос: ответ модели не разобран (${e.message}). Попытка ${attempt + 1} из 3.`);
+    }
+  }
+  // Опрос не собрался — публикуем вечерний пост без опроса
+  console.warn('Опрос не собрался, публикую вечерний пост без опроса:', lastErr && lastErr.message);
+  const text = await generateText(
+    `Вечерний пост по теме утра: «${topic}».\nЗаконченный самостоятельный текст, не ссылайся на утренний пост. Одна острая мысль по теме, 60–100 слов, последней строкой — один честный вопрос читателю.`, 800);
+  return { text: text + tags(), label: `вечер без опроса | ${topic}` };
 }
 
 async function publish(kind, { dryRun = false } = {}) {
@@ -245,24 +310,27 @@ async function publish(kind, { dryRun = false } = {}) {
     if (dryRun) return;
     let url = null;
     for (const ch of CHANNELS) {
-      const r = await apiRequest('api.telegram.org', `/bot${TG_TOKEN}/sendMessage`, { chat_id: ch, text: post.text });
+      const r = await telegramSend('sendMessage', { chat_id: ch, text: post.text }, { channel: ch, probeText: post.text });
       console.log(r.ok ? `✅ ${ch}` : `❌ ${ch}: ${r.description}`);
       if (r.ok && !url) url = postUrl(ch, r);
       if (post.poll) {
-        const p = await apiRequest('api.telegram.org', `/bot${TG_TOKEN}/sendPoll`, {
+        const p = await telegramSend('sendPoll', {
           chat_id: ch, question: post.poll.question.slice(0, 300),
           options: post.poll.options.slice(0, 10).map(o => ({ text: String(o).slice(0, 100) })), is_anonymous: true,
         });
         console.log(p.ok ? `✅ опрос ${ch}` : `❌ опрос ${ch}: ${p.description}`);
+        if (!p.ok) await notifyOwner(`⚠️ Опрос (${post.label}) в ${ch} не опубликован: ${String(p.description || '').slice(0, 300)}`);
       }
     }
     if (url) {
       if (post.feedItem) await markFeedPublished(post.feedItem, url);
       const maxText = post.poll ? `${post.text}\n\nОПРОС: ${post.poll.question}\n— ${post.poll.options.join('\n— ')}` : post.text;
-      await sendMaxCopy('Восстановление личности', maxText);
+      try { await sendMaxCopy('Восстановление личности', maxText); }
+      catch (e) { console.error('Копия для MAX не отправлена:', e.message); }
     }
   } catch (e) {
     console.error('Ошибка:', e.message);
+    await notifyOwner(`⚠️ Пост ${kind === 'morning' ? '10:00' : '18:00'} в ${CHANNELS.join(', ')} не опубликован: ${String(e.message || e).slice(0, 300)}`);
   }
 }
 
